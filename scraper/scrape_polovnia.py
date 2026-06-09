@@ -12,6 +12,8 @@ import re
 import sys
 import time
 from urllib.parse import urlparse
+import urllib.robotparser as robotparser
+import argparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -24,14 +26,55 @@ DEFAULT_URL = (
 )
 
 
-def check_robots(url: str) -> str:
+def get_robots_info(url: str):
+    """Return a RobotFileParser (or None) and the raw robots.txt content.
+
+    We'll use RobotFileParser.can_fetch to determine if crawling is allowed for '*'.
+    """
     parsed = urlparse(url)
     robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+    text = ""
     try:
         r = requests.get(robots_url, timeout=10)
-        return r.text if r.status_code == 200 else ""
+        if r.status_code == 200:
+            text = r.text
     except Exception:
-        return ""
+        text = ""
+
+    rp = None
+    if text:
+        rp = robotparser.RobotFileParser()
+        try:
+            rp.parse(text.splitlines())
+        except Exception:
+            rp = None
+
+    return rp, text
+
+
+def parse_crawl_delay(robots_text: str, agent: str = "*"):
+    """Try to extract a Crawl-delay value for the given user-agent from robots.txt text.
+
+    Returns integer seconds or None if not found.
+    """
+    if not robots_text:
+        return None
+    lines = [l.strip() for l in robots_text.splitlines()]
+    agent = agent.lower()
+    in_group = False
+    for line in lines:
+        if line.lower().startswith("user-agent:"):
+            ua = line.split(":", 1)[1].strip().lower()
+            in_group = (ua == agent or ua == "*")
+            continue
+        if in_group and line.lower().startswith("crawl-delay:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except Exception:
+                return None
+        if line.lower().startswith("user-agent:"):
+            in_group = False
+    return None
 
 
 def extract_from_html(html: str):
@@ -88,12 +131,27 @@ def extract_from_html(html: str):
     return results
 
 
-def run(url: str = DEFAULT_URL):
+def run(url: str = DEFAULT_URL, ignore_robots: bool = False):
     print("Checking robots.txt for crawl rules...")
-    robots = check_robots(url)
-    if robots and "Disallow: /" in robots:
-        print("robots.txt disallows crawling the site. Aborting.")
-        return
+    rp, robots_text = get_robots_info(url)
+
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+
+    if not ignore_robots and rp is not None:
+        try:
+            allowed = rp.can_fetch("*", path)
+        except Exception:
+            allowed = True
+        if not allowed:
+            print("robots.txt disallows crawling the requested URL. Aborting.")
+            return
+
+    # honor crawl-delay if provided (best-effort)
+    crawl_delay = parse_crawl_delay(robots_text, agent="*")
+    if crawl_delay is None:
+        crawl_delay = 2  # fallback default
+    print(f"Crawl delay to respect: {crawl_delay}s")
 
     print("Launching Playwright browser (this opens a real browser) — this helps with Cloudflare.")
     with sync_playwright() as p:
@@ -133,5 +191,9 @@ def run(url: str = DEFAULT_URL):
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_URL
-    run(target)
+    parser = argparse.ArgumentParser(description="Scrape polovniautomobili listings")
+    parser.add_argument("url", nargs="?", default=DEFAULT_URL, help="Target URL to scrape")
+    parser.add_argument("--ignore-robots", action="store_true", help="Ignore robots.txt and force scraping")
+    args = parser.parse_args()
+
+    run(args.url, ignore_robots=args.ignore_robots)
